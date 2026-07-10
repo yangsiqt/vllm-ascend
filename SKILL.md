@@ -70,7 +70,7 @@ Validated on the current Ascend host with:
 
 - CANN runtime sourced from `/usr/local/Ascend/cann-9.0.0/set_env.sh`.
 - `torch==2.10.0`, `torch_npu==2.10.0`, `torch.version.cann == 9.0.0`.
-- `torch.npu.is_available() == True`, one visible Ascend 910B3 device.
+- `torch.npu.is_available() == True`, one visible Ascend 910B2C device.
 - vLLM source at `/root/vllm`, checked out to
   `.github/vllm-main-verified.commit`:
   `1f486d96a17303ce8db8e02be39545b2be338446`.
@@ -115,6 +115,20 @@ VLLM_VERSION=0.24.0 PYTHONPATH=/root/vllm:/root/vllm-ascend \
   tests/ut/attention/a2/test_mla_v1.py::TestAscendMLAImpl::test_forward_prefill_query_quantization_fallback \
   -q
 # 1 passed
+```
+
+Basic NPU runtime validation also passes:
+
+```bash
+source /usr/local/Ascend/cann-9.0.0/set_env.sh
+python - <<'PY'
+import torch, torch_npu
+print(torch.__version__, torch_npu.__version__, torch.version.cann)
+print(torch_npu.npu.get_device_name(0), torch_npu.npu.get_soc_version())
+for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
+    print(dtype, torch.zeros((2, 3), dtype=dtype, device="npu"))
+    print(dtype, torch.ones((2, 3), dtype=dtype, device="npu"))
+PY
 ```
 
 Related broader validation:
@@ -163,8 +177,55 @@ PYTHONPATH=/root/vllm:/root/vllm-ascend:$PYTHONPATH
 Do not overwrite it with only `/root/vllm:/root/vllm-ascend`, otherwise
 `acl.so` from `/usr/local/Ascend/cann-9.0.0/python/site-packages` will be hidden.
 
-Current model smoke attempt with `/mnt/moark-models/Qwen3-0.6B` is blocked by a
-base runtime operator failure before model weights are loaded:
+The current host completes model smoke tests with `/mnt/moark-models/Qwen3-0.6B`.
+
+Default path:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="/mnt/moark-models/Qwen3-0.6B",
+    trust_remote_code=True,
+    max_model_len=128,
+    max_num_seqs=1,
+    gpu_memory_utilization=0.3,
+    enforce_eager=True,
+)
+out = llm.generate(["Hello, my name is"],
+                   SamplingParams(max_tokens=8, temperature=0.0))
+print(out[0].outputs[0].text)
+# Lina. I'm a 2
+```
+
+Prefill query quantization enabled:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="/mnt/moark-models/Qwen3-0.6B",
+    trust_remote_code=True,
+    max_model_len=128,
+    max_num_seqs=1,
+    gpu_memory_utilization=0.3,
+    enforce_eager=True,
+    attention_config={"use_prefill_query_quantization": True},
+)
+out = llm.generate(["Hello, my name is"],
+                   SamplingParams(max_tokens=8, temperature=0.0))
+print(out[0].outputs[0].text)
+# Lila. I'm a 2
+```
+
+The enabled run confirms that vLLM accepts
+`AttentionConfig.use_prefill_query_quantization` and vLLM-Ascend can complete a
+real dense-model generation with the parameter enabled.
+
+## Historical Runtime Issue
+
+An earlier host was blocked by a base runtime operator failure before model
+weights were loaded:
 
 ```bash
 source /usr/local/Ascend/cann-9.0.0/set_env.sh
