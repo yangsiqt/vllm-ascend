@@ -53,7 +53,7 @@ from vllm_ascend.ops.layer_shard_linear import (
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.quantization.methods.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8_static import AscendW8A8LinearMethod
-from vllm_ascend.quantization.utils import enable_fa_quant
+from vllm_ascend.quantization.utils import enable_fa_quant, enable_prefill_query_quantization
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     AscendDeviceType,
@@ -766,6 +766,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         self.layer_name = kwargs.get("layer_name")
         self.fa_quant_layer = enable_fa_quant(self.vllm_config, self.layer_name)
+        self.prefill_query_quant_layer = enable_prefill_query_quantization(self.vllm_config, self.layer_name)
         if self.fa_quant_layer:
             self.dtype = torch.float8_e4m3fn if get_ascend_device_type() == AscendDeviceType.A5 else torch.int8
         else:
@@ -1153,6 +1154,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         if prefill_metadata is None or prefill_metadata.chunked_context is None:
             return prefix_output, prefix_lse
 
+        if self.prefill_query_quant_layer:
+            logger.warning_once(
+                "use_prefill_query_quantization is enabled, but Ascend MLA chunked prefill context does not "
+                "support query quantization yet; fallback to the default prefill attention path."
+            )
+
         iters = len(prefill_metadata.chunked_context.seq_tot)
         cache_kv_c = kv_c_and_k_pe_cache[0]
         cache_k_pe = kv_c_and_k_pe_cache[1]
@@ -1299,6 +1306,12 @@ class AscendMLAImpl(MLAAttentionImpl):
             common_kwargs["query_rope"] = q_pe
             common_kwargs["key_rope"] = k_pe
             query, key = q_nope, k_nope
+
+        if self.prefill_query_quant_layer:
+            logger.warning_once(
+                "use_prefill_query_quantization is enabled, but Ascend MLA prefill PFA does not support query "
+                "dequantization yet; fallback to the default prefill attention path."
+            )
 
         attn_output, attn_lse = torch_npu.npu_fused_infer_attention_score(query, key, value, **common_kwargs)
 

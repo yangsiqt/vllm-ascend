@@ -224,3 +224,22 @@ def enable_fa_quant(vllm_config, layer_name=None) -> bool:
         else:
             return True
     return False
+
+
+def use_prefill_query_quantization(vllm_config) -> bool:
+    attention_config = getattr(vllm_config, "attention_config", None)
+    return getattr(attention_config, "use_prefill_query_quantization", False) is True
+
+
+def enable_prefill_query_quantization(vllm_config, layer_name=None) -> bool:
+    if not use_prefill_query_quantization(vllm_config):
+        return False
+    enabled = enable_fa_quant(vllm_config, layer_name)
+    if not enabled:
+        logger.info_once(
+            "Unable to perform Ascend prefill query quantization when "
+            "use_prefill_query_quantization is enabled. Please ensure the model "
+            "uses an Ascend FA quantization configuration and the current layer "
+            "is enabled for FA quantization.",
+        )
+    return enabled

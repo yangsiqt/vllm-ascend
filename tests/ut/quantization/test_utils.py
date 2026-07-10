@@ -11,8 +11,10 @@ from vllm_ascend.quantization import AscendCompressedTensorsConfig
 from vllm_ascend.quantization.modelslim_config import MODELSLIM_CONFIG_FILENAME, AscendModelSlimConfig
 from vllm_ascend.quantization.utils import (
     detect_quantization_method,
+    enable_prefill_query_quantization,
     enable_fa_quant,
     maybe_auto_detect_quantization,
+    use_prefill_query_quantization,
 )
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD
 
@@ -191,3 +193,28 @@ class TestEnableFaQuant(TestBase):
         self.assertTrue(result)
         result = enable_fa_quant(vllm_config, layer_name="test_layer")
         self.assertFalse(result)
+
+
+class TestPrefillQueryQuantization(TestBase):
+    def test_user_switch_defaults_to_false(self):
+        vllm_config = MagicMock()
+        vllm_config.attention_config.use_prefill_query_quantization = False
+
+        self.assertFalse(use_prefill_query_quantization(vllm_config))
+        self.assertFalse(enable_prefill_query_quantization(vllm_config))
+
+    def test_user_switch_requires_fa_quant_capability(self):
+        vllm_config = MagicMock()
+        vllm_config.attention_config.use_prefill_query_quantization = True
+        vllm_config.quant_config = AscendModelSlimConfig(W8A8_CONFIG)
+
+        self.assertTrue(use_prefill_query_quantization(vllm_config))
+        self.assertFalse(enable_prefill_query_quantization(vllm_config))
+
+    def test_user_switch_enables_fa_quantized_layer(self):
+        vllm_config = MagicMock()
+        vllm_config.attention_config.use_prefill_query_quantization = True
+        vllm_config.quant_config = AscendModelSlimConfig(FAKQUANT_CONFIG)
+        vllm_config.kv_transfer_config = KVTransferConfig(kv_connector="MultiConnector", kv_role="kv_consumer")
+
+        self.assertTrue(enable_prefill_query_quantization(vllm_config))
