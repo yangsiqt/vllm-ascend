@@ -429,10 +429,13 @@ class TestAscendAttentionBackendImpl(TestBase):
     @patch("vllm_ascend.attention.attention_v1.logger.warning_once")
     @patch("vllm_ascend.attention.attention_v1.DeviceOperator.npu_fused_infer_attention_score")
     @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
+    @patch.dict("os.environ", {"VLLM_ASCEND_PREFILL_Q_QUANT_FORCE_TND": "1"})
+    @patch("torch_npu.npu_fused_infer_attention_score_v2")
     @patch("torch_npu.npu_prompt_flash_attention")
     def test_forward_prefill_query_quantization_prefill_no_cache(
         self,
         mock_prompt_flash_attention,
+        mock_fused_infer_attention_score_v2,
         mock_reshape_and_cache,
         mock_fused_infer_attention_score,
         mock_warning_once,
@@ -458,20 +461,22 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.model_runner_type = "generate"
         self.impl.vllm_config.attention_config.use_prefill_query_quantization = True
 
-        mock_prompt_flash_attention.return_value = torch.ones(1, 10, 8, 64)
+        mock_fused_infer_attention_score_v2.return_value = (torch.ones(10, 8, 64), None)
 
         output = self.impl.forward(self.layer_no_quant, query, key, value, kv_cache, metadata, output)
 
         mock_warning_once.assert_not_called()
-        mock_prompt_flash_attention.assert_called_once()
+        mock_prompt_flash_attention.assert_not_called()
+        mock_fused_infer_attention_score_v2.assert_called_once()
         mock_fused_infer_attention_score.assert_not_called()
-        args, kwargs = mock_prompt_flash_attention.call_args
+        args, kwargs = mock_fused_infer_attention_score_v2.call_args
         assert args[0].dtype == torch.int8
-        assert args[1].dtype == torch.int8
-        assert args[2].dtype == torch.int8
-        assert kwargs["deq_scale1"].dtype == torch.float32
-        assert kwargs["quant_scale1"].dtype == torch.float32
-        assert kwargs["deq_scale2"].dtype == torch.float32
+        assert args[1].dtype == key.dtype
+        assert args[2].dtype == value.dtype
+        assert kwargs["query_quant_mode"] == 3
+        assert kwargs["key_quant_mode"] == 0
+        assert kwargs["value_quant_mode"] == 0
+        assert kwargs["dequant_scale_query"].dtype == torch.float32
         assert output.shape == (10, 8, 64)
 
     @patch("vllm_ascend.attention.attention_v1.logger.warning_once")

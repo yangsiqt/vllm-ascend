@@ -17,6 +17,8 @@
 
 from dataclasses import dataclass
 from enum import Enum
+import os
+import time
 
 import torch
 import torch_npu
@@ -441,6 +443,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.sinks = sinks
         self.layerIndex = 0
         self.enable_hamming_sparse = is_enable_hamming_sparse()
+        self._prefill_query_quant_tnd_disabled = False
+        self._prefill_query_quant_causal_masks: dict[tuple[torch.device, int], torch.Tensor] = {}
         # Some mixed-attention models cannot rely on the iteration order of
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
@@ -459,6 +463,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         scale = (x.abs().max().float() / 127.0).clamp(min=1.0e-8)
         x_int8 = torch.clamp(torch.round(x.float() / scale), -127, 127).to(torch.int8)
         return x_int8, scale.reshape(1)
+
+    @staticmethod
+    def _dynamic_int8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.device.type != "npu":
+            return AscendAttentionBackendImpl._per_tensor_int8_quant(x)
+        x_int8, scale = torch_npu.npu_dynamic_quant(x, dst_type=torch.int8)
+        return x_int8, scale.to(torch.float32)
 
     @staticmethod
     def _unflatten_prefill_tensor(x: torch.Tensor, seq_lens: list[int]) -> torch.Tensor:
@@ -482,6 +493,110 @@ class AscendAttentionBackendImpl(AttentionImpl):
             "fallback to the default prefill attention path.",
             backend,
         )
+
+    @staticmethod
+    def _prefill_query_quant_profile_enabled() -> bool:
+        return os.getenv("VLLM_ASCEND_PREFILL_Q_QUANT_PROFILE", "0") == "1"
+
+    @staticmethod
+    def _prefill_query_quant_bsnd_pfa_enabled() -> bool:
+        return os.getenv("VLLM_ASCEND_PREFILL_Q_QUANT_ALLOW_BSND_PFA", "0") == "1"
+
+    @staticmethod
+    def _prefill_query_quant_tnd_enabled() -> bool:
+        return os.getenv("VLLM_ASCEND_PREFILL_Q_QUANT_FORCE_TND", "0") == "1"
+
+    @staticmethod
+    def _profile_sync() -> float:
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            torch.npu.synchronize()
+        return time.perf_counter()
+
+    def _get_prefill_query_quant_causal_mask(self, device: torch.device, max_seq_len: int) -> torch.Tensor:
+        key = (device, max_seq_len)
+        attn_mask = self._prefill_query_quant_causal_masks.get(key)
+        if attn_mask is None:
+            attn_mask = torch.triu(torch.ones(max_seq_len, max_seq_len, dtype=torch.uint8, device=device), diagonal=1)
+            self._prefill_query_quant_causal_masks[key] = attn_mask
+        return attn_mask
+
+    def _forward_prefill_query_quant_tnd(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: "AscendMetadata",
+    ) -> torch.Tensor | None:
+        if (
+            self._prefill_query_quant_tnd_disabled
+            or not self._prefill_query_quant_tnd_enabled()
+            or attn_metadata.attn_state != AscendAttentionState.PrefillNoCache
+            or self.attn_type == AttentionType.ENCODER_DECODER
+            or self.sliding_window is not None
+            or self.sinks is not None
+            or not attn_metadata.causal
+        ):
+            return None
+
+        actual_seq_lengths = attn_metadata.actual_seq_lengths_q
+        if actual_seq_lengths is None or len(actual_seq_lengths) == 0:
+            return None
+
+        num_tokens = int(actual_seq_lengths[-1])
+        query = query[:num_tokens]
+        key = key[:num_tokens]
+        value = value[:num_tokens]
+
+        profile = self._prefill_query_quant_profile_enabled()
+        t0 = self._profile_sync() if profile else 0.0
+        quant_query, query_dequant_scale = self._dynamic_int8_quant(query)
+        t1 = self._profile_sync() if profile else 0.0
+        dequant_one = torch.ones(1, dtype=torch.float32, device=query.device)
+
+        try:
+            attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                quant_query,
+                key,
+                value,
+                num_query_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                input_layout="TND",
+                atten_mask=attn_metadata.attn_mask,
+                sparse_mode=3,
+                softmax_scale=self.scale,
+                block_table=None,
+                block_size=128,
+                actual_seq_qlen=actual_seq_lengths,
+                actual_seq_kvlen=actual_seq_lengths,
+                query_quant_mode=3,
+                key_quant_mode=0,
+                value_quant_mode=0,
+                dequant_scale_query=query_dequant_scale,
+                dequant_scale_key=dequant_one,
+                dequant_scale_value=dequant_one,
+            )
+            t2 = self._profile_sync() if profile else 0.0
+        except Exception as exc:
+            self._prefill_query_quant_tnd_disabled = True
+            error = str(exc)
+            if len(error) > 500:
+                error = error[:500] + "... <truncated>"
+            logger.warning_once(
+                "use_prefill_query_quantization is enabled, but Ascend dense TND query quantization failed; "
+                "fallback to the default prefill attention path. error=%s",
+                error,
+            )
+            return None
+
+        if profile:
+            logger.info(
+                "Prefill query quant TND profile: tokens=%s quant_ms=%.3f attention_ms=%.3f total_ms=%.3f",
+                num_tokens,
+                (t1 - t0) * 1000,
+                (t2 - t1) * 1000,
+                (t2 - t0) * 1000,
+            )
+        return attn_output.view(num_tokens, self.num_heads, self.head_size)
 
     def _forward_prefill_query_quant_pfa(
         self,
@@ -516,9 +631,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
         padded_key = self._unflatten_prefill_tensor(key, seq_lens)
         padded_value = self._unflatten_prefill_tensor(value, seq_lens)
 
-        quant_query, query_scale = self._per_tensor_int8_quant(padded_query)
-        quant_key, key_scale = self._per_tensor_int8_quant(padded_key)
-        quant_value, value_scale = self._per_tensor_int8_quant(padded_value)
+        profile = self._prefill_query_quant_profile_enabled()
+        t0 = self._profile_sync() if profile else 0.0
+        quant_query, query_scale = self._dynamic_int8_quant(padded_query)
+        quant_key, key_scale = self._dynamic_int8_quant(padded_key)
+        quant_value, value_scale = self._dynamic_int8_quant(padded_value)
+        t1 = self._profile_sync() if profile else 0.0
 
         softmax_quant_scale = torch.tensor([127.0], dtype=torch.float32, device=query.device)
         deq_scale1 = (query_scale * key_scale).to(torch.float32)
@@ -527,9 +645,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_mask = None
         if attn_metadata.causal:
             max_seq_len = padded_query.shape[1]
-            attn_mask = torch.triu(
-                torch.ones(max_seq_len, max_seq_len, dtype=torch.uint8, device=query.device), diagonal=1
-            )
+            attn_mask = self._get_prefill_query_quant_causal_mask(query.device, max_seq_len)
 
         attn_output = torch_npu.npu_prompt_flash_attention(
             quant_query,
@@ -547,6 +663,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
             input_layout="BSND",
             sparse_mode=0,
         )
+        t2 = self._profile_sync() if profile else 0.0
+        if profile:
+            logger.info(
+                "Prefill query quant BSND/PFA profile: tokens=%s quant_ms=%.3f attention_ms=%.3f total_ms=%.3f",
+                num_tokens,
+                (t1 - t0) * 1000,
+                (t2 - t1) * 1000,
+                (t2 - t0) * 1000,
+            )
         return self._flatten_prefill_tensor(attn_output, seq_lens).view(num_tokens, self.num_heads, self.head_size)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
@@ -1666,7 +1791,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
             output[:num_tokens] = attn_output[:num_tokens]
             return output
         if use_prefill_query_quantization(self.vllm_config) and self._is_prefill_state(attn_metadata.attn_state):
-            quantized_attn_output = self._forward_prefill_query_quant_pfa(query, key, value, attn_metadata)
+            quantized_attn_output = self._forward_prefill_query_quant_tnd(query, key, value, attn_metadata)
+            if quantized_attn_output is None and self._prefill_query_quant_bsnd_pfa_enabled():
+                quantized_attn_output = self._forward_prefill_query_quant_pfa(query, key, value, attn_metadata)
             if quantized_attn_output is not None:
                 output[: quantized_attn_output.shape[0]] = quantized_attn_output
                 return output
